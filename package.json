@@ -1,0 +1,57 @@
+{
+  "name": "dsh-plugin-template-batch",
+  "version": "0.1.0",
+  "description": "DeepSeek Harness plugin: batch-generate filled docx/xlsx files from templates with LLM-constructed, validated records",
+  "license": "MIT",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "py/*.py",
+    "requirements.txt",
+    "locale/*.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "cordis",
+    "template",
+    "office",
+    "docx",
+    "xlsx",
+    "batch"
+  ],
+  "engines": {
+    "node": ">=24.0.0",
+    "dsh": ">=0.2.2-rc.5 <0.3.0"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.1.0",
+    "@deepseek-ai/dsh-tools": "0.2.2-rc.5",
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "scripts": {
+    "check": "node --check index.js && python -m compileall -q py tests",
+    "test:py": "python -m unittest discover -s tests -p \"test_*.py\" -v"
+  }
+}

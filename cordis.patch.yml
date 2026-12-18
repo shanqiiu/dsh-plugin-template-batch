@@ -1,0 +1,4 @@
+- insert:
+    - id: template-batch
+      name: dsh-plugin-template-batch
+      config: {}

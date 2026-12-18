@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+pnpm-lock.yaml
+.env
+.DS_Store
+Thumbs.db
+
+# Generated outputs and template caches
+**/records.json
+**/report.json
+**/mapping.json
+**/data.xlsx
+**/output/
+template-batch-output/
+办公自动/
+登记表/
+体检表/
+报告单/
+办公表格/
+index.json
+_plans.json
+_candidates.json

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Template Batch Generator",
+    "description": "Batch-generate filled docx/xlsx files from templates with LLM-constructed, hard-validated records."
+  }
+}
