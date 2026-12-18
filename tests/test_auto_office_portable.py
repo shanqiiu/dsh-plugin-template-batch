@@ -16,7 +16,7 @@ class AutoOfficePortableTests(unittest.TestCase):
     def test_plan_only_uses_explicit_roots(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "templates"
-            office = source / "excel表格模板大全" / "办公excel表格模板大全" / "02-人事行政表格"
+            office = source / "教务" / "学生成绩"
             office.mkdir(parents=True)
             wb = openpyxl.Workbook()
             ws = wb.active
@@ -39,12 +39,16 @@ class AutoOfficePortableTests(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
-            plans_path = output / "办公自动" / "_plans.json"
+            plans_path = output / "自动生成" / "_plans.json"
             self.assertTrue(plans_path.exists())
             payload = json.loads(plans_path.read_text(encoding="utf-8"))
             self.assertGreaterEqual(payload["summary"]["planned"], 1)
             kinds = {p["kind"] for p in payload["plans"]}
             self.assertIn("table", kinds)
+            plan = payload["plans"][0]
+            self.assertEqual(plan["category"], "自动生成/教务/学生成绩")
+            self.assertTrue(plan["auto_domain"])
+            self.assertIn("samples", plan["template_context"])
 
     def test_generate_help(self):
         proc = subprocess.run(

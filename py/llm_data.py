@@ -18,8 +18,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 os.environ.setdefault("ATF_PROMPT_LOG", "0")
 import llm_client as atf_llm  # noqa: E402
+import constraint_engine
+import domain_adapter
 
-PROMPT_VERSION = "atf.template-data/v2"
+PROMPT_VERSION = "atf.template-data/v3"
 RECORDS_SCHEMA = "atf.template-records/v1"
 MIN_DATE = date(2026, 11, 1)
 MAX_DATE = date(2026, 12, 17)
@@ -386,6 +388,9 @@ def validate_records(spec: dict, fields: list[str], records) -> list[str]:
     allowed = set(fields) | derived
     blank_ok = set(spec.get("blank_fields", [])) | {
         "hearing_tick", "hearing_fail", "vision_tick", "vision_fail"}
+    # Templates driven by an LLM-generated domain profile use generic presence checks plus
+    # profile constraints instead of medical/Chinese-specific legacy field rules.
+    universal = bool(spec.get("_domain_profile"))
     for idx, rec in enumerate(records):
         if not isinstance(rec, dict):
             errors.append(f"记录{idx+1}: 必须是 JSON 对象")
@@ -404,6 +409,8 @@ def validate_records(spec: dict, fields: list[str], records) -> list[str]:
                     errors.append(f"记录{idx+1}: seq 应为 {idx + 1}")
             except ValueError as exc:
                 errors.append(f"记录{idx+1}: seq 错误：{exc}")
+        if universal:
+            continue
         for f in ("name", "child_name", "parent_name", "teacher_name"):
             if f in fields and rec.get(f) is not None:
                 try:
@@ -459,7 +466,11 @@ def validate_records(spec: dict, fields: list[str], records) -> list[str]:
                     _parse_vision(rec.get(f))
                 except ValueError as exc:
                     errors.append(f"记录{idx+1}: {f} {exc}")
-    _check_unique(records, fields, errors)
+    if not universal:
+        _check_unique(records, fields, errors)
+
+    # Machine-checkable constraints from the domain profile.
+    errors.extend(constraint_engine.validate_constraints(spec.get("constraints") or [], records))
 
     # Template-specific semantic checks.
     validator = spec.get("validator") or _VALIDATORS.get(slug)
@@ -969,7 +980,9 @@ _VALIDATORS = {
 # ---------------------------------------------------------------------------
 
 def _rules_for(spec: dict) -> dict:
-    """Per-template prompt rules: SLUG_RULES entry or spec['data_rules']."""
+    """Per-template prompt rules: generated profile rules win over built-in rules."""
+    if spec.get("_domain_profile") and spec.get("data_rules"):
+        return spec["data_rules"]
     rules = SLUG_RULES.get(spec["slug"]) or spec.get("data_rules")
     if not rules:
         raise KeyError(
@@ -985,16 +998,27 @@ def _profile(spec: dict, rules: dict) -> tuple[str, str]:
     return domain, review_focus
 
 
+def _constraints_block(spec: dict) -> str:
+    constraints = spec.get("constraints") or []
+    if not constraints:
+        return ""
+    lines = "\n".join(f"- {json.dumps(item, ensure_ascii=False)}" for item in constraints)
+    return f"\n程序硬约束（逐条校验，必须完全满足）：\n{lines}\n"
+
+
 def _field_lines(spec: dict, fields: list[str], labels: dict[str, str]) -> str:
-    slug = spec["slug"]
     rules = _rules_for(spec)
     overrides = rules.get("field_overrides", {})
     extra_hints = rules.get("field_hints", {})
+    use_global = not (spec.get("auto_domain") or spec.get("_domain_profile"))
     lines = []
     for key in fields:
-        hint = overrides.get(key) or extra_hints.get(key) or FIELD_HINTS.get(key)
-        if hint is None:
-            raise KeyError(f"{slug}: 字段 {key} 缺少 FIELD_HINTS / field_overrides 说明")
+        hint = overrides.get(key) or extra_hints.get(key)
+        if not hint and use_global:
+            hint = FIELD_HINTS.get(key)
+        if not hint:
+            label = labels.get(key, key)
+            hint = f"{label}，按字段实际含义填写合理值"
         label = labels.get(key, key)
         lines.append(f"- {key}（{label}）：{hint}")
     return "\n".join(lines)
@@ -1014,7 +1038,8 @@ def _generation_prompt(spec: dict, fields: list[str], labels: dict[str, str]) ->
         f"{_field_lines(spec, fields, labels)}\n\n"
         "场景与业务规则：\n"
         f"{rules['scenario']}\n"
-        f"{rules['rules']}\n\n"
+        f"{rules['rules']}\n"
+        f"{_constraints_block(spec)}\n"
         "通用要求：\n"
         "- 所有人物、机构、号码等实体信息均虚构，不得使用真实可查的个人信息。\n"
         "- 同一模板内姓名、证件号、手机号等标识字段不得重复。\n"
@@ -1036,7 +1061,8 @@ def _repair_prompt(spec: dict, fields: list[str], labels: dict[str, str],
         f"{_field_lines(spec, fields, labels)}\n\n"
         "场景与业务规则：\n"
         f"{rules['scenario']}\n"
-        f"{rules['rules']}\n\n"
+        f"{rules['rules']}\n"
+        f"{_constraints_block(spec)}\n"
         f"校验失败原因（第 {attempt} 次修复）：\n{err_text}\n\n"
         "上一次的完整记录：\n"
         f"```json\n{json.dumps(previous, ensure_ascii=False)}\n```\n\n"
@@ -1110,7 +1136,8 @@ def _derive_records(spec: dict, records: list[dict]) -> list[dict]:
 
 
 def generate_records(spec: dict, fields: list[str], labels: dict[str, str],
-                     out_dir: Path, *, refresh: bool = False) -> tuple[list[dict], dict]:
+                     out_dir: Path, *, refresh: bool = False, auto_domain: bool = False,
+                     template_context: dict | None = None) -> tuple[list[dict], dict]:
     """Return validated records for one template; reuse frozen cache unless refresh."""
     cache_path = out_dir / "records.json"
     slug = spec["slug"]
@@ -1118,17 +1145,29 @@ def generate_records(spec: dict, fields: list[str], labels: dict[str, str],
         cached = json.loads(cache_path.read_text(encoding="utf-8"))
         if cached.get("schema") != RECORDS_SCHEMA or cached.get("slug") != slug:
             raise RuntimeError(f"{cache_path} 格式不匹配，请使用 --refresh-llm 重新生成")
-        records = cached.get("records")
-        errors = validate_records(spec, fields, records)
-        if errors:
-            raise RuntimeError(f"{cache_path} 未通过校验，请使用 --refresh-llm 重新生成：\n" + "\n".join(errors[:10]))
-        return records, cached
+        cached_profile = cached.get("domain_profile")
+        if not (auto_domain and not isinstance(cached_profile, dict)):
+            if isinstance(cached_profile, dict):
+                domain_adapter.merge_profile(spec, cached_profile)
+            records = cached.get("records")
+            errors = validate_records(spec, fields, records)
+            if errors:
+                raise RuntimeError(f"{cache_path} 未通过校验，请使用 --refresh-llm 重新生成：\n" + "\n".join(errors[:10]))
+            return records, cached
 
     cfg = atf_llm.load_config()
     llm_cfg = cfg.get("llm") or {}
     if not llm_cfg.get("configured"):
         raise RuntimeError("LLM 未配置（缺 base_url/model），无法生成数据")
     model = llm_cfg.get("model") or ""
+    profile = None
+    existing_rules = SLUG_RULES.get(slug) or spec.get("data_rules")
+    if auto_domain or not existing_rules:
+        ctx = template_context if template_context is not None else spec.get("template_context")
+        profile = domain_adapter.analyze_template(
+            spec, fields, labels, out_dir, refresh=refresh,
+            template_context=ctx, cfg=cfg)
+        domain_adapter.merge_profile(spec, profile)
     calls: list[dict] = []
     errors: list[str] = []
     records: list[dict] | None = None
@@ -1200,8 +1239,11 @@ def generate_records(spec: dict, fields: list[str], labels: dict[str, str],
         "attempts": attempts_used,
         "calls": calls,
         "validation": {"hard": "pass", "review": review},
+        "domain": spec.get("domain", ""),
         "records": records,
     }
+    if profile is not None:
+        payload["domain_profile"] = profile
     tmp = cache_path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     tmp.replace(cache_path)
@@ -1219,5 +1261,7 @@ def public_meta(payload: dict) -> dict:
         "attempts": payload.get("attempts"),
         "calls": payload.get("calls"),
         "validation": payload.get("validation"),
+        "domain": payload.get("domain", ""),
+        "domain_profile": domain_adapter.public_profile_meta(payload.get("domain_profile")),
         "records_file": "records.json",
     }

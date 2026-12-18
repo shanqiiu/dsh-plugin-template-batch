@@ -368,7 +368,7 @@ def _render_to_target(target: Path, render_fn):
     return info, actual
 
 
-def build_template(spec: dict, *, refresh_llm: bool) -> dict:
+def build_template(spec: dict, *, refresh_llm: bool, auto_domain: bool = False) -> dict:
     source = _source_path(spec)
     if not source.is_file():
         raise FileNotFoundError(source)
@@ -382,8 +382,21 @@ def build_template(spec: dict, *, refresh_llm: bool) -> dict:
 
     llm_fields = _llm_fields(spec)
     cache_used = (out_dir / "records.json").exists() and not refresh_llm
+    template_context = spec.get("template_context")
+    if not isinstance(template_context, dict):
+        template_context = {
+            "kind": "table" if spec.get("mode") == "multi" else "form",
+            "file_name": source.name,
+            "structure": [
+                f"category={spec.get('category', '')}",
+                f"mode={spec.get('mode', '')}",
+                f"source={spec.get('source', '')}",
+                f"fields={len(llm_fields)}",
+            ],
+        }
     records, llm_payload = llm_data.generate_records(
-        spec, llm_fields, labels, out_dir, refresh=refresh_llm)
+        spec, llm_fields, labels, out_dir, refresh=refresh_llm,
+        auto_domain=auto_domain, template_context=template_context)
     if len(records) != spec["record_count"]:
         raise RuntimeError(f"{spec['slug']}: 记录数 {len(records)} != {spec['record_count']}")
 
@@ -440,9 +453,12 @@ def build_template(spec: dict, *, refresh_llm: bool) -> dict:
     fields = _ledger_fields(spec, records)
     write_ledger(out_dir / "data.xlsx", ledger_records, output_names, fields, labels)
 
+    profile_file = "domain_profile.json" if (out_dir / "domain_profile.json").is_file() else ""
     mapping = {
         "slug": spec["slug"], "title": spec["title"], "category": spec["category"],
-        "domain": spec.get("domain", ""), "source_root": spec.get("source_root", ""),
+        "domain": spec.get("domain", ""), "purpose": spec.get("purpose", ""),
+        "domain_profile": profile_file,
+        "source_root": spec.get("source_root", ""),
         "mode": spec["mode"], "source": spec["source"], "template": template_name,
         "filename": spec["filename"], "data_source": "llm",
         "fields": [{"key": key, "label": labels.get(key, key)} for key in fields],
@@ -455,7 +471,8 @@ def build_template(spec: dict, *, refresh_llm: bool) -> dict:
 
     report = {
         "slug": spec["slug"], "title": spec["title"], "category": spec["category"],
-        "domain": spec.get("domain", ""), "source_root": spec.get("source_root", ""),
+        "domain": spec.get("domain", ""), "purpose": spec.get("purpose", ""),
+        "domain_profile": profile_file, "source_root": spec.get("source_root", ""),
         "mode": spec["mode"], "source": spec["source"],
         "template": {"path": template_name, "sha256": sha256_file(template_path),
                      "size": template_path.stat().st_size},
@@ -470,7 +487,8 @@ def build_template(spec: dict, *, refresh_llm: bool) -> dict:
         json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {
         "slug": spec["slug"], "title": spec["title"], "category": spec["category"],
-        "domain": spec.get("domain", ""), "source_root": spec.get("source_root", ""),
+        "domain": spec.get("domain", ""), "purpose": spec.get("purpose", ""),
+        "source_root": spec.get("source_root", ""),
         "mode": spec["mode"], "source": spec["source"],
         "dir": f"{spec['category']}/{spec['slug']}",
         "template": f"{spec['category']}/{spec['slug']}/{template_name}",
@@ -641,6 +659,8 @@ def main():
                         help="生成产物输出目录")
     parser.add_argument("--only", default="",
                         help="逗号分隔的 slug 或 category/slug，仅处理这些已配置模板")
+    parser.add_argument("--auto-domain", action="store_true",
+                        help="强制调用 LLM 分析每个模板的领域并覆盖其领域规则")
     args = parser.parse_args()
 
     global ROOT, SOURCE_ROOT, OFFICE_ROOT
@@ -666,7 +686,8 @@ def main():
     llm_model = ""
     for spec in templates:
         try:
-            item = build_template(spec, refresh_llm=args.refresh_llm)
+            item = build_template(spec, refresh_llm=args.refresh_llm,
+                                  auto_domain=args.auto_domain)
         except Exception as exc:  # noqa: BLE001 - 单个模板失败时继续处理其余模板，保留已生成缓存
             failures.append(f"{spec['category']}/{spec['slug']}: {exc}")
             print(f"[fail] {spec['category']}/{spec['slug']}: {exc}")

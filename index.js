@@ -105,8 +105,10 @@ function buildArgs(mode, ast, sourceRoot, outputRoot) {
   const argv = [path.join(PY_DIR, script), '--source-root', sourceRoot, '--output-root', outputRoot]
   if (mode === 'configured') {
     if (ast.refreshLlm) argv.push('--refresh-llm')
+    if (ast.autoDomain) argv.push('--auto-domain')
     if (ast.only) argv.push('--only', ast.only)
   } else {
+    if (ast.refreshLlm) argv.push('--refresh-llm')
     if (ast.planOnly) argv.push('--plan-only')
     if (ast.folder) argv.push('--folder', ast.folder)
     if (ast.jobs) argv.push('--jobs', String(ast.jobs))
@@ -130,13 +132,13 @@ export async function apply(ctx, config = {}) {
 
   ctx.tools.register(defineTool({
     name: TOOL_NAME,
-    description: 'Batch-generate filled docx/xlsx files from templates with LLM-constructed, hard-validated records. mode=configured renders configured medical/office templates from cached records (or regenerates with refreshLlm); mode=auto infers and renders simple office xlsx templates.',
+    description: 'Batch-generate filled docx/xlsx files from templates with LLM-constructed, hard-validated records. Any domain is supported: the LLM analyzes each template for its domain, field semantics, scenario and machine-checkable constraints before generating data. mode=configured runs configured templates (and auto-analyzes templates without rules, or all with autoDomain); mode=auto recursively infers simple xlsx templates from any folders and auto-adapts their domain.',
     parameters: {
       mode: {
         type: 'string',
         required: true,
         enum: ['configured', 'auto'],
-        description: 'configured: run generate.py for built-in medical/office templates; auto: run auto_office.py for inferred simple office templates.',
+        description: 'configured: run generate.py for configured templates; auto: run auto_office.py for recursively inferred simple xlsx templates from any domain.',
       },
       sourceRoot: {
         type: 'string',
@@ -148,7 +150,11 @@ export async function apply(ctx, config = {}) {
       },
       refreshLlm: {
         type: 'boolean',
-        description: 'configured mode: ignore records.json caches and call the configured LLM again.',
+        description: 'Ignore cached domain profiles/records and call the configured LLM again (both modes).',
+      },
+      autoDomain: {
+        type: 'boolean',
+        description: 'configured mode: force LLM domain analysis even when the template already has built-in rules.',
       },
       only: {
         type: 'string',
@@ -212,7 +218,7 @@ export async function apply(ctx, config = {}) {
       const { script, argv } = buildArgs(mode, args, sourceRoot, outputRoot)
       const indexPath = mode === 'configured'
         ? path.join(outputRoot, 'index.json')
-        : path.join(outputRoot, '办公自动', args.planOnly ? '_plans.json' : 'index.json')
+        : path.join(outputRoot, '自动生成', args.planOnly ? '_plans.json' : 'index.json')
 
       let result
       try {

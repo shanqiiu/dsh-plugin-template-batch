@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Best-effort automatic generation for simple .xlsx templates.
+"""Domain-agnostic automatic generation for simple .xlsx templates.
 
 Scope: clean (no chart/drawing/media/VBA/external link/pivot) single-sheet workbooks
-with <=60 rows, <=20 columns, <=8 merged ranges and <=40 formulas, from the five
-folders under ../文件库模板/excel表格模板大全/办公excel表格模板大全:
-  02-人事行政表格 / 04-财务管理表格 / 07-会议管理表格 / 12-档案管理表格 / 13-各种通知书单
+within configurable structural limits (default <=60 rows, <=20 columns, <=8 merged
+ranges, <=40 formulas), found recursively under --source-root (any folders/domains).
+
+Each inferred template gets an LLM-generated domain profile (domain, field semantics,
+scenario, business rules, declarative constraints, review focus) before data generation.
 
 Usage:
-    python auto_office.py --plan-only     # infer plans and print coverage, no LLM calls
-    python auto_office.py --limit 5       # build the first 5 inferred templates
-    python auto_office.py                 # build all inferred templates (resume via records.json)
-    python auto_office.py --jobs 4        # parallel LLM generation
+    python auto_office.py --plan-only       # infer layouts only, no LLM calls
+    python auto_office.py --limit 5         # build the first 5 inferred templates
+    python auto_office.py --jobs 4          # parallel LLM generation
+    python auto_office.py --refresh-llm     # re-analyze domains and regenerate records
 
-Output root: ROOT/办公自动/<folder>/<slug>/
-    template.xlsx, records.json, mapping.json, data.xlsx, output/, report.json
-Summary: ROOT/办公自动/index.json
+Output root: ROOT/自动生成/<relative-parent-dir>/<slug>/
+    template.xlsx, domain_profile.json, records.json, mapping.json, data.xlsx, output/, report.json
+Summary: ROOT/自动生成/index.json
 """
 from __future__ import annotations
 
@@ -46,15 +48,8 @@ ROOT = Path(os.environ.get("ATF_TEMPLATE_OUTPUT_ROOT") or BASE_DIR).resolve()
 SOURCE_ROOT = Path(
     os.environ.get("ATF_TEMPLATE_SOURCE_ROOT") or (BASE_DIR.parent / "文件库模板")
 ).resolve()
-OFFICE_ROOT = SOURCE_ROOT / OFFICE_SOURCE_ROOT
-AUTO_ROOT = ROOT / "办公自动"
-FOLDERS = [
-    "02-人事行政表格",
-    "04-财务管理表格",
-    "07-会议管理表格",
-    "12-档案管理表格",
-    "13-各种通知书单",
-]
+AUTO_DIR_NAME = "自动生成"
+AUTO_ROOT = ROOT / AUTO_DIR_NAME
 MAX_ROWS = 60
 MAX_COLS = 20
 MAX_MERGES = 8
@@ -77,7 +72,9 @@ _FORM_LABEL_RE = re.compile(
     r"签收人|记录人|主持人|出席人员|参加人|列席人|缺席人|承办人|销毁人|"
     r"签字|签章|签名|盖章|"
     r"人数|数量|金额|费用|预算|标准|单价|合计|天数|次数|年收入|月薪|薪资|"
-    r"类型|方式|类别|状态|是否|"
+    r"类型|方式|类别|状态|是否|等级|成绩|分数|得分|科目|课程|班级|年级|学期|"
+    r"批次|数量|单位|规格|型号|品牌|产地|目的地|起点|终点|航班|车次|运单|订单|"
+    r"科室|病历|诊断|处方|药品|样本|检验|检查|设备|项目|指标|温度|压力|"
     r"请购|采购|领用|借用|归还|车牌|驾驶员|同行|交通|值班|补贴|^公司$)")
 
 _PRINT_LOCK = threading.Lock()
@@ -136,77 +133,103 @@ def _merge_index(ws):
 CANDIDATE_CACHE = AUTO_ROOT / "_candidates.json"
 
 
+def _sample_text(value, limit: int = 80) -> str:
+    if isinstance(value, (datetime, date)):
+        text = value.isoformat()
+    elif isinstance(value, dt_time):
+        text = value.isoformat()
+    else:
+        text = str(value)
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def _corpus_candidates(use_cache: bool = True):
-    """Return simple clean single-sheet candidates with basic metadata."""
+    """Return simple clean single-sheet .xlsx candidates recursively under SOURCE_ROOT."""
     if use_cache and CANDIDATE_CACHE.is_file():
         try:
             cached = json.loads(CANDIDATE_CACHE.read_text(encoding="utf-8"))
             entries = cached.get("files") or []
-            ok = True
+            ok = (cached.get("source_root") == str(SOURCE_ROOT)
+                  and cached.get("limits") == {
+                      "max_rows": MAX_ROWS, "max_cols": MAX_COLS,
+                      "max_merges": MAX_MERGES, "max_formulas": MAX_FORMULAS,
+                  })
             out = []
-            for e in entries:
-                p = OFFICE_ROOT / e["rel"]
-                st = p.stat()
-                if st.st_mtime_ns != e["mtime_ns"] or st.st_size != e["size"]:
-                    ok = False
-                    break
-                out.append({"folder": e["folder"], "path": p, "rel": e["rel"],
-                            "name": e["name"], "stem": _sanitize_stem(p.stem)})
+            if ok:
+                for e in entries:
+                    p = SOURCE_ROOT / e["rel"]
+                    st = p.stat()
+                    if st.st_mtime_ns != e["mtime_ns"] or st.st_size != e["size"]:
+                        ok = False
+                        break
+                    out.append({"folder": e["folder"], "path": p, "rel": e["rel"],
+                                "name": e["name"], "stem": _sanitize_stem(p.stem)})
             if ok:
                 return out
         except Exception:  # noqa: BLE001
             pass
     candidates = []
     cache_entries = []
-    for folder in FOLDERS:
-        root = OFFICE_ROOT / folder
-        if not root.is_dir():
-            continue
-        for dp, _dirnames, filenames in os.walk(root):
-            for name in sorted(filenames):
-                if not name.lower().endswith(".xlsx") or name.startswith("~$"):
+    if not SOURCE_ROOT.is_dir():
+        return []
+    for dp, dirnames, filenames in os.walk(SOURCE_ROOT):
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if not d.startswith(".") and d not in ("__pycache__", "node_modules"))
+        for name in sorted(filenames):
+            if not name.lower().endswith(".xlsx") or name.startswith("~$"):
+                continue
+            path = Path(dp) / name
+            rel = path.relative_to(SOURCE_ROOT).as_posix()
+            parent = Path(rel).parent.as_posix()
+            folder = parent if parent not in (".", "") else "_root"
+            try:
+                with zipfile.ZipFile(path) as z:
+                    parts = z.namelist()
+                if any(any(k in n for k in ("chart", "drawing", "media", "vbaProject",
+                                           "externalLink", "pivot")) for n in parts):
                     continue
-                path = Path(dp) / name
-                rel = path.relative_to(OFFICE_ROOT).as_posix()
-                try:
-                    with zipfile.ZipFile(path) as z:
-                        parts = z.namelist()
-                    if any(any(k in n for k in ("chart", "drawing", "media", "vbaProject",
-                                               "externalLink", "pivot")) for n in parts):
-                        continue
-                    wb = openpyxl.load_workbook(path, data_only=False)
-                    sheets = [ws for ws in wb.worksheets if ws.max_row > 1 or ws.max_column > 1]
-                    if len(sheets) != 1:
-                        wb.close()
-                        continue
-                    ws = sheets[0]
-                    if (ws.max_row > MAX_ROWS or ws.max_column > MAX_COLS
-                            or len(ws.merged_cells.ranges) > MAX_MERGES):
-                        wb.close()
-                        continue
-                    formulas = sum(
-                        1 for row in ws.iter_rows() for cell in row
-                        if _is_formula_value(cell.value))
-                    if formulas > MAX_FORMULAS:
-                        wb.close()
-                        continue
+                wb = openpyxl.load_workbook(path, data_only=False)
+                sheets = [ws for ws in wb.worksheets if ws.max_row > 1 or ws.max_column > 1]
+                if len(sheets) != 1:
                     wb.close()
-                    st = path.stat()
-                    candidates.append({
-                        "folder": folder, "path": path, "rel": rel,
-                        "name": name, "stem": _sanitize_stem(path.stem),
-                    })
-                    cache_entries.append({
-                        "folder": folder, "rel": rel, "name": name,
-                        "mtime_ns": st.st_mtime_ns, "size": st.st_size,
-                    })
-                except Exception:  # noqa: BLE001 - skip corrupt/non-readable files
                     continue
+                ws = sheets[0]
+                if (ws.max_row > MAX_ROWS or ws.max_column > MAX_COLS
+                        or len(ws.merged_cells.ranges) > MAX_MERGES):
+                    wb.close()
+                    continue
+                formulas = sum(
+                    1 for row in ws.iter_rows() for cell in row
+                    if _is_formula_value(cell.value))
+                if formulas > MAX_FORMULAS:
+                    wb.close()
+                    continue
+                wb.close()
+                st = path.stat()
+                candidates.append({
+                    "folder": folder, "path": path, "rel": rel,
+                    "name": name, "stem": _sanitize_stem(path.stem),
+                })
+                cache_entries.append({
+                    "folder": folder, "rel": rel, "name": name,
+                    "mtime_ns": st.st_mtime_ns, "size": st.st_size,
+                })
+            except Exception:  # noqa: BLE001 - skip corrupt/non-readable files
+                continue
     try:
-        AUTO_ROOT.mkdir(exist_ok=True)
+        AUTO_ROOT.mkdir(parents=True, exist_ok=True)
         CANDIDATE_CACHE.write_text(
-            json.dumps({"schema": "atf.auto-candidates/v1", "files": cache_entries},
-                       ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            json.dumps({
+                "schema": "atf.auto-candidates/v1",
+                "source_root": str(SOURCE_ROOT),
+                "limits": {
+                    "max_rows": MAX_ROWS, "max_cols": MAX_COLS,
+                    "max_merges": MAX_MERGES, "max_formulas": MAX_FORMULAS,
+                },
+                "files": cache_entries,
+            }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
     return candidates
@@ -270,7 +293,11 @@ def _hint_for_label(label: str, samples=()) -> str:
     if any(k in s for k in ("备注", "说明", "原因", "内容", "摘要", "事项", "事由", "描述",
                             "意见", "情况")):
         return "简短自然的中文说明（2~40 个汉字）"
-    if any(k in s for k in ("状态", "结果", "类型", "方式", "类别", "是否", "等级")):
+    if any(k in s for k in ("成绩", "分数", "得分", "满分", "及格")):
+        return "按表头含义填写合理分数值（通常 0~100 或规则允许范围）"
+    if any(k in s for k in ("科目", "课程", "班级", "年级", "学期", "专业")):
+        return "与表头含义一致的中文名称或编号"
+    if any(k in s for k in ("状态", "结果", "类型", "方式", "类别", "是否", "等级", "级别")):
         return "简短中文值，与表头含义及行内其他字段一致"
     if any(k in s for k in ("编号", "编码", "单号", "工号", "学号", "证号", "文号", "批号")):
         return "符合表头含义的编号/代码，同一模板内不重复"
@@ -530,8 +557,8 @@ def _infer_table(ws, title: str, sheet_name: str):
     rules_text = (
         "- 每个字段必须严格符合对应中文表头的含义，行内字段之间语义一致、数值合理。\n"
         "- 若字段为序号，按 1 开始顺序递增；编号/姓名/单号等尽量不重复。\n"
-        "- 日期按字段说明的取值；无特殊说明时使用 2026-11-01 至 2026-12-17 之间的合理日期；金额、数量等为非负数字。\n"
-        "- 所有人物、公司/单位、证件号、电话等均为虚构，避免真实可查信息；电话用自然分散的 11 位号码。\n"
+        "- 日期按字段说明取值；无特殊说明时使用合理日期；金额、数量等按含义填写非负数字。\n"
+        "- 所有人物、公司/单位、证件号、电话等均为虚构，避免真实可查信息。\n"
         "- 不要留空；不要输出未定义字段。")
     plan = {
         "kind": "table", "sheet": sheet_name, "title": title,
@@ -705,11 +732,11 @@ def _infer_form(ws, title: str, sheet_name: str):
     ops = [{"op": "cell", "sheet": sheet_name, "cell": f["coord"], "value": "{" + f["key"] + "}"}
            for f in fields if f["coord"]]
     scenario = (f"为《{title}》生成 {FORM_RECORDS} 条记录：按表格中的字段填写一份完整、自然、"
-                "字段之间语义自洽的中文办公单据/表单数据。")
+                "字段之间语义自洽的中文表单/单据数据。")
     rules_text = (
         "- 每个字段必须符合对应中文字段名/标签的含义，字段之间逻辑一致。\n"
-        "- 日期按字段说明取值；无特殊说明时使用 2026-11-01 至 2026-12-17 之间合理日期；金额、数量为非负数字。\n"
-        "- 姓名使用 2~4 个汉字虚构姓名；所有人物、单位、号码均为虚构；电话用自然分散的 11 位号码。\n"
+        "- 日期按字段说明取值；无特殊说明时使用合理日期；金额、数量等按含义填写非负数字。\n"
+        "- 所有人物、单位、号码均为虚构；电话等字段用自然分散的虚构号码。\n"
         "- 不要留空；不要输出未定义字段。")
     plan = {
         "kind": "form", "sheet": sheet_name, "title": title,
@@ -752,20 +779,63 @@ def infer_spec(candidate: dict):
             filename = f"{candidate['stem']}-{{seq:02d}}.xlsx"
             mode = "single"
         slug = candidate["stem"]
+        if plan["kind"] == "table":
+            structure = [
+                f"sheet={ws.title}",
+                f"header_row={plan['header_row']}",
+                f"fields={len(plan['fields'])}",
+                f"rows={plan['record_count']}",
+                "layout=表格：表头行下方每行是一条记录",
+            ]
+            samples = []
+            for r in plan["selected_rows"][:2]:
+                sample = {}
+                for c_s, key in plan["column_keys"].items():
+                    value = ws.cell(r, int(c_s)).value
+                    if value is not None and str(value).strip() != "":
+                        sample[key] = _sample_text(value)
+                for c_s, info in plan["formula_cols"].items():
+                    sample[f"formula_col_{c_s}"] = info.get("formula", "")
+                if sample:
+                    samples.append(sample)
+        else:
+            structure = [
+                f"sheet={ws.title}",
+                f"fields={len(plan['fields'])}",
+                f"records={plan['record_count']}",
+                "layout=表单：每份输出对应一条记录，标签右侧为填写格",
+            ]
+            sample = {}
+            for key, coord in plan.get("field_coords", {}).items():
+                value = ws[coord].value
+                if value is not None and str(value).strip() != "":
+                    sample[key] = _sample_text(value)
+            samples = [sample] if sample else []
+        template_context = {
+            "kind": plan["kind"],
+            "sheet": ws.title,
+            "file_name": candidate["name"],
+            "structure": structure,
+            "samples": samples,
+        }
         spec = {
-            "category": f"办公自动/{candidate['folder']}",
+            "category": f"{AUTO_DIR_NAME}/{candidate['folder']}",
             "slug": slug,
             "title": f"{title}（自动）",
-            "source_root": OFFICE_SOURCE_ROOT,
+            "source_root": "",
             "source": candidate["rel"],
             "mode": mode,
             "filename": filename,
             "record_count": plan["record_count"],
-            "domain": "企业办公",
-            "review_focus": "各字段是否符合表头/字段标签含义，行内及跨行数值、日期、编号是否自洽，是否存在占位符或真实个人信息",
+            "domain": "待领域分析",
+            "purpose": "",
+            "review_focus": "",
             "field_labels": plan["labels"],
             "field_order": plan["fields"],
             "validator": _auto_validator,
+            "auto_domain": True,
+            "constraints": [],
+            "template_context": template_context,
             "data_rules": {
                 "field_hints": plan["field_hints"],
                 "scenario": plan["scenario"],
@@ -915,7 +985,7 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def build_auto(spec: dict) -> dict:
+def build_auto(spec: dict, *, refresh: bool = False) -> dict:
     source = generate._source_path(spec)
     out_dir = ROOT / spec["category"] / spec["slug"]
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -925,15 +995,20 @@ def build_auto(spec: dict) -> dict:
     plan = spec["_auto_plan"]
     labels = spec["field_labels"]
     cache_ok = False
-    if (out_dir / "records.json").exists() and (out_dir / "mapping.json").exists():
+    if (not refresh and (out_dir / "records.json").exists()
+            and (out_dir / "mapping.json").exists()
+            and (out_dir / "domain_profile.json").exists()):
         try:
             old_map = json.loads((out_dir / "mapping.json").read_text(encoding="utf-8"))
             cache_ok = ([f.get("key") for f in old_map.get("fields", [])] == spec["field_order"]
-                        and old_map.get("kind") == plan["kind"])
+                        and old_map.get("kind") == plan["kind"]
+                        and old_map.get("template_sha256", "") == spec.get("template_sha256", ""))
         except Exception:  # noqa: BLE001
             cache_ok = False
     records, llm_payload = llm_data.generate_records(
-        spec, spec["field_order"], labels, out_dir, refresh=not cache_ok)
+        spec, spec["field_order"], labels, out_dir,
+        refresh=refresh or not cache_ok, auto_domain=True,
+        template_context=spec.get("template_context"))
     output_dir = out_dir / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
     for stale in output_dir.iterdir():
@@ -965,9 +1040,15 @@ def build_auto(spec: dict) -> dict:
             output_names.append(name)
     fields = spec["field_order"]
     generate.write_ledger(out_dir / "data.xlsx", records, output_names, fields, labels)
+    profile_file = "domain_profile.json" if (out_dir / "domain_profile.json").is_file() else ""
+    profile_meta = llm_data.public_meta(llm_payload).get("domain_profile") or {}
     mapping = {
         "slug": spec["slug"], "title": spec["title"], "category": spec["category"],
-        "domain": spec["domain"], "source_root": spec["source_root"], "source": spec["source"],
+        "domain": spec.get("domain", ""), "purpose": spec.get("purpose", ""),
+        "domain_profile": profile_file,
+        "template_sha256": spec.get("template_sha256", ""),
+        "constraints": spec.get("constraints", []),
+        "source_root": spec["source_root"], "source": spec["source"],
         "mode": spec["mode"], "filename": spec["filename"], "kind": plan["kind"],
         "record_count": len(records), "fields": [{"key": k, "label": labels.get(k, k)} for k in fields],
         "operations": {"row_ops": spec.get("row_ops", []), "ops": spec.get("ops", [])},
@@ -976,7 +1057,9 @@ def build_auto(spec: dict) -> dict:
     (out_dir / "mapping.json").write_text(json.dumps(mapping, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     report = {
         "slug": spec["slug"], "title": spec["title"], "category": spec["category"],
-        "domain": spec["domain"], "source_root": spec["source_root"], "source": spec["source"],
+        "domain": spec.get("domain", ""), "purpose": spec.get("purpose", ""),
+        "domain_profile": profile_file,
+        "source_root": spec["source_root"], "source": spec["source"],
         "mode": spec["mode"], "kind": plan["kind"], "record_count": len(records),
         "outputs": outputs,
         "all_verify_ok": all(o["verify"].get("ok", True) for o in outputs),
@@ -985,12 +1068,14 @@ def build_auto(spec: dict) -> dict:
             "prompt_version": llm_payload.get("prompt_version"),
             "calls": len(llm_payload.get("calls", [])),
             "validation": llm_payload.get("validation"),
+            "domain_profile": profile_meta,
         },
     }
     (out_dir / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {
         "slug": spec["slug"], "folder": spec["category"].split("/", 1)[1],
         "title": spec["title"], "source": spec["source"], "kind": plan["kind"],
+        "domain": spec.get("domain", ""), "purpose": spec.get("purpose", ""),
         "record_count": len(records), "dir": f"{spec['category']}/{spec['slug']}",
         "outputs": [f"{spec['category']}/{spec['slug']}/{o['file']}" for o in outputs],
         "report": f"{spec['category']}/{spec['slug']}/report.json",
@@ -1019,6 +1104,8 @@ def discover_plans():
             failures.append({**cand, "reason": reason})
             continue
         spec["_hash"] = digest
+        spec["template_sha256"] = digest
+        spec.setdefault("template_context", {})["fingerprint"] = digest
         seen_hashes[digest] = cand["rel"]
         plans.append(spec)
     # ensure unique slugs per folder
@@ -1052,31 +1139,41 @@ def _summary(failures, plans, configured_skipped, generated, failed_build):
 
 
 def main():
+    global ROOT, SOURCE_ROOT, AUTO_ROOT, CANDIDATE_CACHE
+    global MAX_ROWS, MAX_COLS, MAX_MERGES, MAX_FORMULAS
     parser = argparse.ArgumentParser()
     parser.add_argument("--plan-only", action="store_true")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--jobs", type=int, default=1)
     parser.add_argument("--folder", default="", help="only generate plans from a folder substring")
+    parser.add_argument("--refresh-llm", action="store_true",
+                        help="ignore domain/records caches and call the LLM again")
     parser.add_argument("--source-root", default=os.environ.get("ATF_TEMPLATE_SOURCE_ROOT")
                         or str(BASE_DIR.parent / "文件库模板"),
-                        help="模板源目录")
+                        help="模板源目录（递归扫描任意子目录）")
     parser.add_argument("--output-root", default=os.environ.get("ATF_TEMPLATE_OUTPUT_ROOT")
                         or str(BASE_DIR),
-                        help="自动生成产物输出目录（其下创建 办公自动/）")
+                        help="自动生成产物输出目录（其下创建 自动生成/）")
+    parser.add_argument("--max-rows", type=int, default=MAX_ROWS)
+    parser.add_argument("--max-cols", type=int, default=MAX_COLS)
+    parser.add_argument("--max-merges", type=int, default=MAX_MERGES)
+    parser.add_argument("--max-formulas", type=int, default=MAX_FORMULAS)
     args = parser.parse_args()
 
-    global ROOT, SOURCE_ROOT, OFFICE_ROOT, AUTO_ROOT, CANDIDATE_CACHE
     ROOT = Path(args.output_root).resolve()
     SOURCE_ROOT = Path(args.source_root).resolve()
-    OFFICE_ROOT = SOURCE_ROOT / OFFICE_SOURCE_ROOT
-    AUTO_ROOT = ROOT / "办公自动"
+    AUTO_ROOT = ROOT / AUTO_DIR_NAME
     CANDIDATE_CACHE = AUTO_ROOT / "_candidates.json"
+    MAX_ROWS = max(2, args.max_rows)
+    MAX_COLS = max(2, args.max_cols)
+    MAX_MERGES = max(0, args.max_merges)
+    MAX_FORMULAS = max(0, args.max_formulas)
     if not SOURCE_ROOT.is_dir():
         parser.error(f"source root does not exist: {SOURCE_ROOT}")
     ROOT.mkdir(parents=True, exist_ok=True)
     generate.ROOT = ROOT
     generate.SOURCE_ROOT = SOURCE_ROOT
-    generate.OFFICE_ROOT = OFFICE_ROOT
+    generate.OFFICE_ROOT = SOURCE_ROOT / OFFICE_SOURCE_ROOT
 
     t0 = time.time()
     candidates, plans, failures, configured_skipped = discover_plans()
@@ -1086,8 +1183,7 @@ def main():
     _log(f"[plan] simple candidates={summary['discovered_simple']} configured_skipped={configured_skipped} "
          f"plans={summary['planned']} (table={summary['planned_table']}, form={summary['planned_form']}) "
          f"inference_failed={summary['inference_failed']} ({time.time()-t0:.1f}s)")
-    # persist plans/failures summary
-    AUTO_ROOT.mkdir(exist_ok=True)
+    AUTO_ROOT.mkdir(parents=True, exist_ok=True)
     plan_dump = {
         "schema": "atf.auto-plans/v1",
         "summary": summary,
@@ -1097,18 +1193,21 @@ def main():
         "inference_failures": [{"folder": f["folder"], "source": f["rel"], "reason": f["reason"]}
                                for f in failures],
     }
-    (AUTO_ROOT / "_plans.json").write_text(json.dumps(plan_dump, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    (AUTO_ROOT / "_plans.json").write_text(
+        json.dumps(plan_dump, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if args.plan_only:
         return 0
 
     targets = plans[:args.limit] if args.limit else plans
     generated, failed_build = [], []
-    # resume: mark already built reports as generated without calling LLM
     todo = []
     for spec in targets:
         out_dir = ROOT / spec["category"] / spec["slug"]
         report_path = out_dir / "report.json"
-        if report_path.exists() and (out_dir / "records.json").exists() and (out_dir / "mapping.json").exists():
+        if (not args.refresh_llm and report_path.exists()
+                and (out_dir / "records.json").exists()
+                and (out_dir / "mapping.json").exists()
+                and (out_dir / "domain_profile.json").exists()):
             try:
                 rep = json.loads(report_path.read_text(encoding="utf-8"))
                 rec = json.loads((out_dir / "records.json").read_text(encoding="utf-8"))
@@ -1117,11 +1216,14 @@ def main():
                 if (rep.get("record_count") == len(rec.get("records", []))
                         and mapping.get("kind") == spec["_auto_plan"]["kind"]
                         and mapped_fields == spec["field_order"]
-                        and rep.get("source") == spec["source"]):
+                        and rep.get("source") == spec["source"]
+                        and mapping.get("template_sha256", "") == spec.get("template_sha256", "")):
                     generated.append({
                         "slug": spec["slug"], "folder": spec["category"].split("/", 1)[1],
                         "title": spec["title"], "source": spec["source"],
                         "kind": spec["_auto_plan"]["kind"],
+                        "domain": rep.get("domain") or mapping.get("domain", ""),
+                        "purpose": rep.get("purpose") or mapping.get("purpose", ""),
                         "record_count": rep["record_count"],
                         "dir": f"{spec['category']}/{spec['slug']}",
                         "outputs": [f"{spec['category']}/{spec['slug']}/{o['file']}" for o in rep["outputs"]],
@@ -1136,8 +1238,9 @@ def main():
     def worker(spec):
         t = time.time()
         try:
-            result = build_auto(spec)
-            _log(f"[ok] {spec['category']}/{spec['slug']} [{result['kind']} {result['record_count']} -> {len(result['outputs'])}] {time.time()-t:.1f}s")
+            result = build_auto(spec, refresh=args.refresh_llm)
+            _log(f"[ok] {spec['category']}/{spec['slug']} "
+                 f"[{result['kind']} {result['record_count']} -> {len(result['outputs'])}] {time.time()-t:.1f}s")
             return ("ok", result, None)
         except Exception as exc:  # noqa: BLE001
             _log(f"[fail] {spec['category']}/{spec['slug']}: {exc}")
@@ -1155,6 +1258,11 @@ def main():
         else:
             failed_build.append(payload)
     summary = _summary(failures, plans, configured_skipped, generated, failed_build)
+    by_domain: dict[str, int] = {}
+    for item in generated:
+        domain = item.get("domain") or "未分类"
+        by_domain[domain] = by_domain.get(domain, 0) + 1
+    summary["by_domain"] = by_domain
     index = {
         "schema": "atf.auto-office/v1",
         "plan_version": PLAN_VERSION,
@@ -1165,13 +1273,17 @@ def main():
                                for f in failures],
     }
     if not args.limit and not args.folder:
-        valid = {(p["category"], p["slug"]) for p in plans}
-        for folder_dir in AUTO_ROOT.iterdir():
-            if not folder_dir.is_dir() or folder_dir.name.startswith("_"):
+        valid_paths = set()
+        for p in plans:
+            rel_category = p["category"].split("/", 1)[1] if "/" in p["category"] else ""
+            valid_paths.add((AUTO_ROOT / rel_category / p["slug"]).resolve())
+        for dirpath, _dirnames, filenames in os.walk(AUTO_ROOT, topdown=False):
+            current = Path(dirpath)
+            if current == AUTO_ROOT:
                 continue
-            for sub in folder_dir.iterdir():
-                if sub.is_dir() and (f"办公自动/{folder_dir.name}", sub.name) not in valid:
-                    shutil.rmtree(sub, ignore_errors=True)
+            if (("report.json" in filenames or "mapping.json" in filenames)
+                    and current.resolve() not in valid_paths):
+                shutil.rmtree(current, ignore_errors=True)
     (AUTO_ROOT / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     _log(f"[done] {time.time()-t0:.1f}s summary={json.dumps(summary, ensure_ascii=False)}")
     return 0

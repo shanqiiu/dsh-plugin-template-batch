@@ -12,8 +12,10 @@ Thumbs.db
 **/report.json
 **/mapping.json
 **/data.xlsx
+**/domain_profile.json
 **/output/
 template-batch-output/
+自动生成/
 办公自动/
 登记表/
 体检表/
